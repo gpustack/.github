@@ -123,12 +123,32 @@ on:
         type: string
         default: "English"
       ocr-version:
-        description: 'npm version spec for @alibaba-group/open-code-review (v1.9.6 or newer).'
+        description: 'npm version spec for @alibaba-group/open-code-review (v1.9.6 or newer), "fork:<tag>" for a prebuilt binary from the fork release, or "source" to build from the fork checkout.'
         required: false
         type: string
-        default: "latest"
+        default: "fork:v1.13.13-patched.1"
       review-concurrency:
-        description: 'Value passed to `ocr review --concurrency`; empty keeps the OCR default.'
+        description: 'Value passed to `ocr review --concurrency`; also caps unified in-flight LLM requests unless llm-max-in-flight overrides it.'
+        required: false
+        type: string
+        default: "4"
+      llm-max-retries:
+        description: 'Maximum LLM retry attempts on retryable errors such as HTTP 429 (mapped to OCR_LLM_MAX_RETRIES; empty/0 keeps CLI default 5).'
+        required: false
+        type: string
+        default: "8"
+      llm-retry-max-delay:
+        description: 'Maximum exponential backoff cap in seconds on HTTP 429 responses without Retry-After (mapped to OCR_LLM_RETRY_MAX_DELAY; empty/0 keeps CLI default 60).'
+        required: false
+        type: string
+        default: "60"
+      llm-max-rpm:
+        description: 'Optional client-wide LLM requests-per-minute ceiling across all concurrent subtasks (mapped to OCR_LLM_MAX_RPM; empty/0 means unlimited).'
+        required: false
+        type: string
+        default: ""
+      llm-max-in-flight:
+        description: 'Optional unified cap on concurrent in-flight LLM HTTP requests across all task types (mapped to OCR_LLM_MAX_IN_FLIGHT; empty follows review-concurrency).'
         required: false
         type: string
         default: ""
@@ -154,7 +174,7 @@ on:
         description: 'Total token budget (input+output) for the whole review; dispatch stops once exceeded, partial results still publish, exit 0. Empty = unlimited.'
         required: false
         type: string
-        default: "10000000"
+        default: "30000000"
       # Timeout layering, outermost first: the job-level timeout-minutes is the
       # hard ceiling; review-task-timeout bounds each file's review inside it;
       # llm-timeout bounds a single LLM request inside a file's review. The
@@ -487,8 +507,8 @@ jobs:
           fi
           echo "token=${SELECTED}" >> "${GITHUB_OUTPUT}"
       - name: Run OpenCodeReview
-        # Fork build based on v1.12.12 with two patches on top
-        # (thxcode/open-code-review, branch v1.12.12-patched):
+        # Fork build based on v1.13.13 with four patches on top
+        # (thxcode/open-code-review, branch v1.13.13-patched):
         # 1. incremental dedup recognizes this App's own past comments via
         #    the ocr comment marker — upstream isBotComment only matches
         #    github-actions[bot] once getAuthenticatedLogin() 403s under an
@@ -497,9 +517,16 @@ jobs:
         # 2. the prior_context input (enabled below) fetches this PR's prior
         #    review threads + maintainer replies and appends a digest to the
         #    background, so a rebase-forced full re-review no longer
-        #    re-raises already-answered findings (gpustack-operator#503).
-        # Switch back to upstream once both land in a release.
-        uses: thxcode/open-code-review@v1.12.12-patched
+        #    re-raises already-answered findings (gpustack-operator#503);
+        # 3. unified in-flight LLM concurrency limiter, cross-goroutine HTTP
+        #    429 shared cooldown with extended backoff when Retry-After is
+        #    absent, and configurable retry/rate-limit knobs (max_retries,
+        #    retry_max_delay, max_rpm, max_in_flight);
+        # 4. ocr_version='fork:<tag>' downloads the SHA256-verified prebuilt
+        #    CLI binary from this fork's GitHub Releases (with 'source' still
+        #    available as a build-from-checkout fallback).
+        # Switch back to upstream once these land in a release.
+        uses: thxcode/open-code-review@v1.13.13-patched
         with:
           # See the pin comment above: prior review context injected into the
           # reviewer background, excluded from the checkpoint fingerprint.
@@ -515,6 +542,10 @@ jobs:
           language: ${{ inputs.language }}
           ocr_version: ${{ inputs.ocr-version }}
           review_concurrency: ${{ inputs.review-concurrency }}
+          llm_max_retries: ${{ inputs.llm-max-retries }}
+          llm_retry_max_delay: ${{ inputs.llm-retry-max-delay }}
+          llm_max_rpm: ${{ inputs.llm-max-rpm }}
+          llm_max_in_flight: ${{ inputs.llm-max-in-flight }}
           effort: ${{ inputs.effort }}
           llm_timeout: ${{ inputs.llm-timeout }}
           review_task_timeout: ${{ inputs.review-task-timeout }}
