@@ -1,5 +1,5 @@
 name: sync-third-party-images
-run-name: "Sync: ${{ inputs.images }}"
+run-name: "Sync: ${{ inputs.images || github.event.client_payload.images }}${{ github.event.client_payload.correlation_id && format(' [{0}]', github.event.client_payload.correlation_id) || '' }}"
 
 permissions: {}
 
@@ -7,7 +7,8 @@ defaults:
   run:
     shell: bash
 
-# Run it from the Actions tab via "Run workflow"; results are shown in the job summary.
+# Run from the Actions tab via "Run workflow", or trigger via repository_dispatch
+# (event_type: sync-third-party-images); results are shown in the job summary.
 on:
   workflow_dispatch:
     inputs:
@@ -40,6 +41,9 @@ on:
         required: false
         default: false
         type: boolean
+  repository_dispatch:
+    types:
+      - sync-third-party-images
 
 concurrency:
   group: ${{ github.workflow }}
@@ -51,14 +55,18 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 180
     steps:
-      # skopeo is preinstalled on GitHub-hosted Ubuntu runners.
+      # skopeo and jq are preinstalled on GitHub-hosted Ubuntu runners.
       - name: 🔄 Sync Images
         env:
           # Inputs go through env instead of being inlined, to avoid shell injection.
-          IMAGES: ${{ inputs.images }}
-          TARGETS: ${{ format('{0} {1} {2}', inputs.to_quay && 'quay' || '', inputs.to_swr && 'swr' || '', inputs.to_dockerhub && 'dockerhub' || '') }}
-          MIRRORED: ${{ inputs.mirrored }}
-          OVERWRITE: ${{ inputs.overwrite }}
+          EVENT_NAME: ${{ github.event_name }}
+          CLIENT_PAYLOAD: ${{ toJson(github.event.client_payload) }}
+          INPUT_IMAGES: ${{ inputs.images }}
+          INPUT_TO_QUAY: ${{ inputs.to_quay }}
+          INPUT_TO_SWR: ${{ inputs.to_swr }}
+          INPUT_TO_DOCKERHUB: ${{ inputs.to_dockerhub }}
+          INPUT_MIRRORED: ${{ inputs.mirrored }}
+          INPUT_OVERWRITE: ${{ inputs.overwrite }}
           DOCKER_USER: ${{ secrets.DOCKER_USER }}
           DOCKER_PASSWORD: ${{ secrets.DOCKER_PASSWORD }}
           DOCKER_QUAY_USER: ${{ secrets.DOCKER_QUAY_USER }}
@@ -85,6 +93,7 @@ jobs:
 
           declare -A LOGGED_IN=()
           ROWS=() PULLS=() FAILS=()
+          IMAGES="" TARGETS="" MIRRORED="false" OVERWRITE="false"
           LAST_ERR=""
           TMP=$(mktemp) ERR=$(mktemp)
 
@@ -258,15 +267,72 @@ jobs:
             synced "$shown" "$dst" "$(cat "$TMP")" "Synced"
           }
 
+          # Resolve inputs from either workflow_dispatch or repository_dispatch client_payload.
+          # Targets are ordered quay -> swr -> dockerhub (dockerhub last).
+          resolve_inputs() {
+            local to_quay to_swr to_dockerhub flags payload_err
+            local -a selected=()
+
+            if [[ "${EVENT_NAME:-}" == "repository_dispatch" ]]; then
+              if ! jq -e 'type == "object"' >/dev/null 2>&1 <<< "${CLIENT_PAYLOAD:-null}"; then
+                err "repository_dispatch requires a JSON object client_payload"
+                exit 1
+              fi
+              if ! IMAGES=$(jq -er '
+                if .images == null then ""
+                elif (.images | type) == "string" then .images
+                else error("images must be a string")
+                end
+              ' 2>"$ERR" <<< "$CLIENT_PAYLOAD"); then
+                payload_err=$(cat "$ERR")
+                err "Invalid repository_dispatch payload: ${payload_err:-failed to parse images}"
+                exit 1
+              fi
+              if ! flags=$(jq -er '
+                def bool($k; $def):
+                  if .[$k] == null then $def
+                  elif (.[$k] | type) == "boolean" then .[$k]
+                  else error("\($k) must be a boolean")
+                  end;
+                [
+                  bool("to_quay"; true),
+                  bool("to_swr"; false),
+                  bool("to_dockerhub"; false),
+                  bool("mirrored"; false),
+                  bool("overwrite"; false)
+                ] | map(tostring) | join(" ")
+              ' 2>"$ERR" <<< "$CLIENT_PAYLOAD"); then
+                payload_err=$(cat "$ERR")
+                err "Invalid repository_dispatch payload: ${payload_err:-failed to parse boolean flags}"
+                exit 1
+              fi
+              read -r to_quay to_swr to_dockerhub MIRRORED OVERWRITE <<< "$flags"
+            else
+              IMAGES="${INPUT_IMAGES:-}"
+              to_quay="${INPUT_TO_QUAY:-true}"
+              to_swr="${INPUT_TO_SWR:-false}"
+              to_dockerhub="${INPUT_TO_DOCKERHUB:-false}"
+              MIRRORED="${INPUT_MIRRORED:-false}"
+              OVERWRITE="${INPUT_OVERWRITE:-false}"
+            fi
+
+            [[ "$to_quay" == true ]] && selected+=(quay)
+            [[ "$to_swr" == true ]] && selected+=(swr)
+            [[ "$to_dockerhub" == true ]] && selected+=(dockerhub)
+            TARGETS="${selected[*]:-}"
+          }
+
           main() {
             local entry target src t dst path
             local -a entries targets
             local -A seen=()
 
+            resolve_inputs
+
             # References never contain whitespace; stripping it tolerates "a = b" and ", ".
             IFS=',' read -ra entries <<< "${IMAGES//[[:space:]]/}"
             read -ra targets <<< "$TARGETS"
-            TARGETS="${targets[*]}"
+            TARGETS="${targets[*]:-}"
 
             if [[ -z "${IMAGES//[[:space:],]/}" ]]; then err "Please provide at least one image"; exit 1; fi
             if ((${#targets[@]} == 0)); then err "Please choose at least one target"; exit 1; fi
