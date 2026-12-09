@@ -67,8 +67,8 @@ jobs:
           INPUT_TO_DOCKERHUB: ${{ inputs.to_dockerhub }}
           INPUT_MIRRORED: ${{ inputs.mirrored }}
           INPUT_OVERWRITE: ${{ inputs.overwrite }}
-          DOCKER_USER: ${{ secrets.DOCKER_USER }}
-          DOCKER_PASSWORD: ${{ secrets.DOCKER_PASSWORD }}
+          DOCKER_USER: ${{ secrets.CI_DOCKERHUB_PASSWORD != '' && (secrets.CI_DOCKERHUB_USERNAME || 'gpustack') || secrets.DOCKER_USER }}
+          DOCKER_PASSWORD: ${{ secrets.CI_DOCKERHUB_PASSWORD || secrets.DOCKER_PASSWORD }}
           DOCKER_QUAY_USER: ${{ secrets.DOCKER_QUAY_USER }}
           DOCKER_QUAY_PASSWORD: ${{ secrets.DOCKER_QUAY_PASSWORD }}
           DOCKER_SWR_REGISTRY: ${{ secrets.DOCKER_SWR_REGISTRY }}
@@ -92,6 +92,7 @@ jobs:
           RATE_RE='toomanyrequests|too many requests|status code 429|rate limit'
 
           declare -A LOGGED_IN=()
+          declare -A LOGIN_FAILED=()
           ROWS=() PULLS=() FAILS=()
           IMAGES="" TARGETS="" MIRRORED="false" OVERWRITE="false"
           LAST_ERR=""
@@ -185,6 +186,10 @@ jobs:
           login() {
             local host="$1" user="" pass="" out
             [[ -n "${LOGGED_IN[$host]:-}" ]] && return 0
+            if [[ -n "${LOGIN_FAILED[$host]:-}" ]]; then
+              LAST_ERR="${LOGIN_FAILED[$host]}"
+              return 1
+            fi
             case "$host" in
               docker.io)   user="$DOCKER_USER";      pass="$DOCKER_PASSWORD" ;;
               quay.io)     user="$DOCKER_QUAY_USER"; pass="$DOCKER_QUAY_PASSWORD" ;;
@@ -192,10 +197,13 @@ jobs:
             esac
             if [[ -z "$user" || -z "$pass" ]]; then
               LAST_ERR="$host requires login, but no credentials are configured"
+              LOGIN_FAILED[$host]="$LAST_ERR"
               return 1
             fi
             if ! out=$(printf '%s' "$pass" | skopeo login "$host" --username "$user" --password-stdin 2>&1); then
               LAST_ERR="Login to $host failed: $out"
+              LOGIN_FAILED[$host]="$LAST_ERR"
+              log "$LAST_ERR"
               err "Failed to log in to $host, please check the credentials"
               return 1
             fi

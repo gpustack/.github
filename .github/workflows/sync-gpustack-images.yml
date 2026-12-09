@@ -133,9 +133,12 @@ jobs:
 
       - name: 🔑 Login to Docker Hub (Improve API Limits)
         if: env.HAS_NEW_IMAGES == 'true' && inputs.docker_login == 'true'
+        env:
+          DOCKER_USER: ${{ secrets.CI_DOCKERHUB_PASSWORD != '' && (secrets.CI_DOCKERHUB_USERNAME || 'gpustack') || secrets.DOCKER_USER }}
+          DOCKER_PASSWORD: ${{ secrets.CI_DOCKERHUB_PASSWORD || secrets.DOCKER_PASSWORD }}
         run: |
           # Log in to Docker Hub to raise the pull rate limit
-          echo "${{ secrets.DOCKER_PASSWORD }}" | docker login -u "${{ secrets.DOCKER_USER }}" docker.io --password-stdin
+          printf '%s' "$DOCKER_PASSWORD" | docker login -u "$DOCKER_USER" docker.io --password-stdin
 
       - name: 🔄 Sync to Quay.io
         if: env.HAS_NEW_IMAGES == 'true'
