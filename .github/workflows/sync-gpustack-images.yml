@@ -42,6 +42,11 @@ jobs:
   sync-images:
     name: Compare and Sync Images
     runs-on: ubuntu-latest
+    env:
+      SYNC_PARALLEL: 3 # Images copied at the same time
+      SYNC_ATTEMPTS: 3 # Attempts per image
+      SYNC_TIMEOUT: 45m # Limit for a single attempt
+      SYNC_RETRY_DELAY: 30 # Seconds, multiplied by the attempt number
     steps:
       - name: 🏷️ Fetch Latest Tags
         id: get_tags
@@ -132,7 +137,7 @@ jobs:
           fi
 
       - name: 🔑 Login to Docker Hub (Improve API Limits)
-        if: env.HAS_NEW_IMAGES == 'true' && inputs.docker_login == 'true'
+        if: env.HAS_NEW_IMAGES == 'true' && inputs.docker_login
         env:
           DOCKER_USER: ${{ secrets.CI_DOCKERHUB_PASSWORD != '' && (secrets.CI_DOCKERHUB_USERNAME || 'gpustack') || secrets.DOCKER_USER }}
           DOCKER_PASSWORD: ${{ secrets.CI_DOCKERHUB_PASSWORD || secrets.DOCKER_PASSWORD }}
@@ -140,35 +145,54 @@ jobs:
           # Log in to Docker Hub to raise the pull rate limit
           printf '%s' "$DOCKER_PASSWORD" | docker login -u "$DOCKER_USER" docker.io --password-stdin
 
+      - name: 🧰 Prepare Sync Script
+        if: env.HAS_NEW_IMAGES == 'true'
+        run: |
+          # Usage: sync-image.sh <registry> <image>
+          cat > "$RUNNER_TEMP/sync-image.sh" <<'SCRIPT'
+          #!/usr/bin/env bash
+          set -uo pipefail
+          registry=$1
+          image=$2
+
+          for ((attempt = 1; attempt <= SYNC_ATTEMPTS; attempt++)); do
+            echo "➡️ Syncing: $image (attempt $attempt/$SYNC_ATTEMPTS)"
+            # A stalled upload never returns on its own, so cap each attempt.
+            # Layers that were already uploaded are skipped on the next attempt.
+            if timeout -k 30s "$SYNC_TIMEOUT" skopeo copy --all --retry-times 3 \
+              "docker://${image}" "docker://${registry}/${image}" 2>&1 | sed -u "s#^#[${image}] #"; then
+              echo "✅ Synced: $image"
+              echo "- ✅ \`$image\`" >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+            echo "::warning::Attempt $attempt/$SYNC_ATTEMPTS failed or timed out: $image"
+            if ((attempt < SYNC_ATTEMPTS)); then sleep "$((attempt * SYNC_RETRY_DELAY))"; fi
+          done
+
+          echo "::error::Failed to sync $image"
+          echo "- ❌ \`$image\`" >> "$GITHUB_STEP_SUMMARY"
+          exit 1
+          SCRIPT
+
       - name: 🔄 Sync to Quay.io
         if: env.HAS_NEW_IMAGES == 'true'
         run: |
           # Sync each identified image to Quay.io
           echo "${{ secrets.DOCKER_QUAY_PASSWORD }}" | docker login -u "${{ secrets.DOCKER_QUAY_USER }}" quay.io --password-stdin
-          
+
           echo "#### 🟢 Quay.io" >> "$GITHUB_STEP_SUMMARY"
-          
-          echo "$IMAGES_TO_SYNC" | while read -r image; do
-            if [ -z "$image" ]; then continue; fi
-            echo "➡️ Syncing: $image"
-            skopeo copy --all --retry-times 3 "docker://${image}" "docker://quay.io/${image}" 
-          
-            # Append success status to Job Summary
-            echo "- ✅ \`$image\`" >> "$GITHUB_STEP_SUMMARY"
-          done
+
+          # xargs exits non-zero if any image fails, after all the others have been processed
+          echo "$IMAGES_TO_SYNC" | sed '/^$/d' | \
+            xargs -P "$SYNC_PARALLEL" -I{} bash "$RUNNER_TEMP/sync-image.sh" quay.io {}
 
       - name: 🔄 Sync to SWR
         if: env.HAS_NEW_IMAGES == 'true'
         run: |
           # Sync each identified image to SWR
           echo "${{ secrets.DOCKER_SWR_PASSWORD }}" | docker login -u "${{ secrets.DOCKER_SWR_USER }}" "${{ secrets.DOCKER_SWR_REGISTRY }}" --password-stdin
-          
+
           echo "#### 🔵 SWR" >> "$GITHUB_STEP_SUMMARY"
-          
-          echo "$IMAGES_TO_SYNC" | while read -r image; do
-            if [ -z "$image" ]; then continue; fi
-            echo "➡️ Syncing: $image"
-            skopeo copy --all --retry-times 3 "docker://${image}" "docker://${{ secrets.DOCKER_SWR_REGISTRY }}/${image}"
-          
-            echo "- ✅ \`$image\`" >> "$GITHUB_STEP_SUMMARY"
-          done
+
+          echo "$IMAGES_TO_SYNC" | sed '/^$/d' | \
+            xargs -P "$SYNC_PARALLEL" -I{} bash "$RUNNER_TEMP/sync-image.sh" "${{ secrets.DOCKER_SWR_REGISTRY }}" {}
